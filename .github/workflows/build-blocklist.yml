@@ -1,0 +1,73 @@
+name: Build Blocklist Binary
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "lists/**"
+      - "scripts/build_blocklist.py"
+      - ".github/workflows/build-blocklist.yml"
+  schedule:
+    # Run daily at 03:00 UTC
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      max_bytes:
+        description: "Max .bin size in bytes (default 2550000 for 4MB ESP32)"
+        required: false
+        default: "2550000"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile optimized blocklist.bin
+        run: |
+          MAX_BYTES="${{ github.event.inputs.max_bytes || '2550000' }}"
+          python3 scripts/build_blocklist.py \
+            --sources lists/sources.json \
+            --allowlist lists/allowlist.txt \
+            --out dist/blocklist.bin \
+            --manifest dist/manifest.json \
+            --max-bytes "$MAX_BYTES"
+
+      - name: Verify binary integrity
+        run: |
+          python3 - <<'PY'
+          import struct, zlib
+          data = open("dist/blocklist.bin", "rb").read()
+          magic, ver, bits, ts, dcnt, icnt, crc, total, scnt, label = struct.unpack("<4sHHIIIIII32s", data[:64])
+          assert magic == b"EADB", f"Bad magic: {magic}"
+          assert ver == 1, f"Bad version: {ver}"
+          assert total == len(data), f"Size mismatch: {total} != {len(data)}"
+          calc = zlib.crc32(data[64:]) & 0xFFFFFFFF
+          assert calc == crc, f"CRC mismatch: {calc:#x} != {crc:#x}"
+          print(f"Verified OK: {dcnt:,} domains, {icnt:,} IPs, {total:,} bytes, label={label.rstrip(b'\\x00').decode()}")
+          PY
+
+      - name: Publish latest blocklist release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: ESP-ADBLOCK Latest Blocklist
+          body: |
+            Automated daily optimized binary blocklist for ESP32-WROOM-32 (4MB Flash).
+            Direct download URL for ESP-ADBLOCK dashboard:
+            `https://github.com/${{ github.repository }}/releases/download/latest/blocklist.bin`
+          files: |
+            dist/blocklist.bin
+            dist/manifest.json
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

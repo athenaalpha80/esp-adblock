@@ -1,0 +1,32 @@
+{
+  "max_bytes": 2550000,
+  "domain_sources": [
+    {
+      "name": "HaGeZi Multi Pro++",
+      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro.plus-onlydomains.txt",
+      "enabled": true
+    },
+    {
+      "name": "AdGuard DNS Filter",
+      "url": "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt",
+      "enabled": true
+    },
+    {
+      "name": "StevenBlack Unified",
+      "url": "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+      "enabled": true
+    },
+    {
+      "name": "OISD Small",
+      "url": "https://small.oisd.nl/domainswild2",
+      "enabled": true
+    }
+  ],
+  "ip_sources": [
+    {
+      "name": "IPsum Level 3 Malicious IPs",
+      "url": "https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt",
+      "enabled": true
+    }
+  ]
+}

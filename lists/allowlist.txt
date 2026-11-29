@@ -1,0 +1,15 @@
+# Domains guaranteed never to be blocked in generated blocklist.bin
+# Add one domain per line
+localhost
+localhost.localdomain
+pool.ntp.org
+time.cloudflare.com
+time.google.com
+time.windows.com
+github.com
+raw.githubusercontent.com
+objects.githubusercontent.com
+release-assets.githubusercontent.com
+connectivitycheck.gstatic.com
+captive.apple.com
+msftconnecttest.com

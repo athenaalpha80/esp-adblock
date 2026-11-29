@@ -1,0 +1,32 @@
+# PlatformIO build & cache
+.pio/
+.pioenvs/
+.piolibdeps/
+.clang_complete
+.gcc-flags.json
+compile_commands.json
+
+# Generated firmware, LittleFS assets, and compiled blocklists
+dist/
+data/
+*.bin
+*.elf
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Editors & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+
+# Local secrets (if ever added)
+.env
+include/secrets.h
