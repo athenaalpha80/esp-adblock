@@ -1,11 +1,13 @@
 #include "net_manager.h"
 #include "config.h"
 #include "dns_server.h"
+#include "led.h"
 #include "stats.h"
 #include "updater.h"
 
 #include <ESPmDNS.h>
 #include <WiFi.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <lwip/dns.h>
@@ -15,6 +17,7 @@
 #include <time.h>
 
 NetManager gNet;
+StatusLed gLed;
 
 static constexpr uint32_t STA_CONNECT_TIMEOUT_MS = 15000;
 static constexpr uint32_t STA_RETRY_INTERVAL_MS = 30000;
@@ -220,6 +223,36 @@ int32_t NetManager::getRssi() const {
     return isStaConnected() ? WiFi.RSSI() : 0;
 }
 
+void NetManager::getCpuUsage(uint8_t& core0Pct, uint8_t& core1Pct) const {
+    core0Pct = _cpu0Pct;
+    core1Pct = _cpu1Pct;
+}
+
+void NetManager::sampleCpuUsage() {
+    uint32_t nowMs = millis();
+    if (_lastCpuSampleMs != 0 && (nowMs - _lastCpuSampleMs) < 1000UL) return;
+    _lastCpuSampleMs = nowMs;
+
+    uint32_t nowUs = (uint32_t)esp_timer_get_time();
+    uint32_t idle0 = (uint32_t)ulTaskGetIdleRunTimeCounterForCore(0);
+    uint32_t idle1 = (uint32_t)ulTaskGetIdleRunTimeCounterForCore(1);
+
+    if (_prevTotalUs != 0) {
+        uint32_t dt = nowUs - _prevTotalUs;
+        if (dt > 10000u) {
+            uint32_t di0 = idle0 - _prevIdle0Us;
+            uint32_t di1 = idle1 - _prevIdle1Us;
+            uint32_t busy0 = (di0 >= dt) ? 0u : ((dt - di0) * 100u / dt);
+            uint32_t busy1 = (di1 >= dt) ? 0u : ((dt - di1) * 100u / dt);
+            _cpu0Pct = (uint8_t)(busy0 > 100u ? 100u : busy0);
+            _cpu1Pct = (uint8_t)(busy1 > 100u ? 100u : busy1);
+        }
+    }
+    _prevTotalUs = nowUs;
+    _prevIdle0Us = idle0;
+    _prevIdle1Us = idle1;
+}
+
 void NetManager::runLoop() {
     Serial.printf("[NET] Core %d: Management task running\n", xPortGetCoreID());
 
@@ -304,9 +337,12 @@ void NetManager::runLoop() {
             }
         }
 
+        sampleCpuUsage();
+        gConfig.checkPauseExpiry();
         gUpdater.checkSchedule();
         gStats.persistIfNeeded(false);
+        gLed.tick(connected, _apActive, gUpdater.getStatus().state == UPD_RUNNING);
 
-        vTaskDelay(pdMS_TO_TICKS(200));
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }

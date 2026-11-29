@@ -15,7 +15,6 @@ void StatsTracker::begin() {
 }
 
 void StatsTracker::recordTopBlocked(const char* domain) {
-    // Update existing entry
     int emptyIdx = -1;
     int minIdx = 0;
     uint32_t minCount = UINT32_MAX;
@@ -41,6 +40,34 @@ void StatsTracker::recordTopBlocked(const char* domain) {
     _top[target].count = (emptyIdx >= 0) ? 1 : (minCount + 1);
 }
 
+void StatsTracker::recordClient(uint32_t ip, bool blocked) {
+    if (ip == 0) return;
+    int emptyIdx = -1;
+    int minIdx = 0;
+    uint32_t minTotal = UINT32_MAX;
+
+    for (size_t i = 0; i < TOP_CLIENTS_SIZE; ++i) {
+        if (_clients[i].total == 0) {
+            if (emptyIdx < 0) emptyIdx = (int)i;
+            continue;
+        }
+        if (_clients[i].ip == ip) {
+            _clients[i].total++;
+            if (blocked) _clients[i].blocked++;
+            return;
+        }
+        if (_clients[i].total < minTotal) {
+            minTotal = _clients[i].total;
+            minIdx = (int)i;
+        }
+    }
+
+    int target = (emptyIdx >= 0) ? emptyIdx : minIdx;
+    _clients[target].ip = ip;
+    _clients[target].total = 1;
+    _clients[target].blocked = blocked ? 1 : 0;
+}
+
 void StatsTracker::recordQuery(const char* domain, uint32_t clientIp, uint16_t qtype,
                                uint8_t blockReason, bool cached, uint16_t latencyMs) {
     if (!_mutex) return;
@@ -54,6 +81,7 @@ void StatsTracker::recordQuery(const char* domain, uint32_t clientIp, uint16_t q
         if (blockReason == 2) _ipBlockedQueries++;
         recordTopBlocked(domain);
     }
+    recordClient(clientIp, blockReason > 0);
 
     time_t now = time(nullptr);
     uint32_t ts = (now > 1700000000) ? (uint32_t)now : (uint32_t)(millis() / 1000);
@@ -67,7 +95,6 @@ void StatsTracker::recordQuery(const char* domain, uint32_t clientIp, uint16_t q
     _hours[hIdx].total++;
     if (blockReason > 0) _hours[hIdx].blocked++;
 
-    // Ring buffer log
     QueryLogEntry& e = _recent[_recentHead];
     strncpy(e.domain, domain, sizeof(e.domain) - 1);
     e.domain[sizeof(e.domain) - 1] = '\0';
@@ -94,7 +121,6 @@ void StatsTracker::snapshot(StatsSnapshot& out) {
     out.ipBlockedQueries = _ipBlockedQueries;
     out.bytesSaved = _bytesSaved;
 
-    // Order hourly buckets chronologically ending at current hour
     time_t now = time(nullptr);
     uint32_t ts = (now > 1700000000) ? (uint32_t)now : (uint32_t)(millis() / 1000);
     uint32_t curHourKey = ts / 3600u;
@@ -108,7 +134,7 @@ void StatsTracker::snapshot(StatsSnapshot& out) {
         }
     }
 
-    // Copy & sort top blocked domains descending
+    // Top blocked domains descending
     TopDomainEntry tmp[TOP_BLOCKED_SIZE];
     size_t n = 0;
     for (size_t i = 0; i < TOP_BLOCKED_SIZE; ++i) {
@@ -124,11 +150,27 @@ void StatsTracker::snapshot(StatsSnapshot& out) {
         }
     }
     out.topCount = (n > 12) ? 12 : n;
-    for (size_t i = 0; i < out.topCount; ++i) {
-        out.top[i] = tmp[i];
-    }
+    for (size_t i = 0; i < out.topCount; ++i) out.top[i] = tmp[i];
 
-    // Copy recent queries newest-first
+    // Top clients descending by total queries
+    ClientStatEntry ctmp[TOP_CLIENTS_SIZE];
+    size_t cn = 0;
+    for (size_t i = 0; i < TOP_CLIENTS_SIZE; ++i) {
+        if (_clients[i].total > 0) ctmp[cn++] = _clients[i];
+    }
+    for (size_t i = 0; i < cn; ++i) {
+        for (size_t j = i + 1; j < cn; ++j) {
+            if (ctmp[j].total > ctmp[i].total) {
+                ClientStatEntry sw = ctmp[i];
+                ctmp[i] = ctmp[j];
+                ctmp[j] = sw;
+            }
+        }
+    }
+    out.clientCount = (cn > 10) ? 10 : cn;
+    for (size_t i = 0; i < out.clientCount; ++i) out.clients[i] = ctmp[i];
+
+    // Recent queries newest-first
     out.recentCount = _recentCount;
     for (size_t i = 0; i < _recentCount; ++i) {
         size_t idx = (_recentHead + RECENT_LOG_SIZE - 1 - i) % RECENT_LOG_SIZE;
@@ -148,6 +190,7 @@ void StatsTracker::reset() {
     _bytesSaved = 0;
     memset(_hours, 0, sizeof(_hours));
     memset(_top, 0, sizeof(_top));
+    memset(_clients, 0, sizeof(_clients));
     memset(_recent, 0, sizeof(_recent));
     _recentHead = 0;
     _recentCount = 0;
@@ -158,7 +201,7 @@ void StatsTracker::reset() {
 
 void StatsTracker::persistIfNeeded(bool force) {
     uint32_t now = millis();
-    if (!force && (now - _lastPersistMs < 600000UL)) return; // Every 10 minutes
+    if (!force && (now - _lastPersistMs < 600000UL)) return;
     _lastPersistMs = now;
 
     if (!_mutex) return;

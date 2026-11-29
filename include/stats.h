@@ -7,14 +7,15 @@
 
 static constexpr size_t RECENT_LOG_SIZE = 28;
 static constexpr size_t TOP_BLOCKED_SIZE = 32;
+static constexpr size_t TOP_CLIENTS_SIZE = 16;
 
 struct QueryLogEntry {
     char domain[64];
     uint32_t clientIp;
-    uint32_t timestamp; // Unix epoch if NTP synced, else uptime sec
+    uint32_t timestamp;
     uint16_t qtype;
     uint16_t latencyMs;
-    uint8_t blocked;    // 0 = allowed, 1 = domain blocked, 2 = IP blocked
+    uint8_t blocked; // 0 = allowed, 1 = domain blocked, 2 = IP blocked
     uint8_t cached;
 };
 
@@ -23,10 +24,16 @@ struct TopDomainEntry {
     uint32_t count;
 };
 
+struct ClientStatEntry {
+    uint32_t ip;
+    uint32_t total;
+    uint32_t blocked;
+};
+
 struct HourlyBucket {
     uint32_t total;
     uint32_t blocked;
-    uint32_t hourKey; // epoch / 3600 (or uptime / 3600)
+    uint32_t hourKey;
 };
 
 struct StatsSnapshot {
@@ -38,6 +45,8 @@ struct StatsSnapshot {
     HourlyBucket hours[24];
     TopDomainEntry top[12];
     size_t topCount = 0;
+    ClientStatEntry clients[10];
+    size_t clientCount = 0;
     QueryLogEntry recent[RECENT_LOG_SIZE];
     size_t recentCount = 0;
 };
@@ -61,6 +70,7 @@ private:
 
     HourlyBucket _hours[24] = {};
     TopDomainEntry _top[TOP_BLOCKED_SIZE] = {};
+    ClientStatEntry _clients[TOP_CLIENTS_SIZE] = {};
     QueryLogEntry _recent[RECENT_LOG_SIZE] = {};
     size_t _recentHead = 0;
     size_t _recentCount = 0;
@@ -69,6 +79,7 @@ private:
     uint64_t _lastPersistedTotal = 0;
 
     void recordTopBlocked(const char* domain);
+    void recordClient(uint32_t ip, bool blocked);
 };
 
 extern StatsTracker gStats;

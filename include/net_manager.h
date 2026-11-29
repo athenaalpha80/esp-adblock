@@ -24,10 +24,12 @@ public:
     uint32_t getEpoch() const;
     void getTimeString(char* out, size_t outSize) const;
     void getDateTimeString(uint32_t epoch, char* out, size_t outSize) const;
+    void getCpuUsage(uint8_t& core0Pct, uint8_t& core1Pct) const;
 
 private:
     static void taskEntry(void* arg);
     void runLoop();
+    void sampleCpuUsage();
 
     void startAp();
     void stopAp();
@@ -48,6 +50,12 @@ private:
     uint32_t _connectStartMs = 0;
     uint32_t _lastRetryMs = 0;
     uint32_t _lastNtpSyncMs = 0;
+    uint32_t _lastCpuSampleMs = 0;
+    uint32_t _prevTotalUs = 0;
+    uint32_t _prevIdle0Us = 0;
+    uint32_t _prevIdle1Us = 0;
+    volatile uint8_t _cpu0Pct = 0;
+    volatile uint8_t _cpu1Pct = 0;
 };
 
 extern NetManager gNet;

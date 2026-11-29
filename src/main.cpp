@@ -6,6 +6,7 @@
 #include "blocklist.h"
 #include "config.h"
 #include "dns_server.h"
+#include "led.h"
 #include "net_manager.h"
 #include "stats.h"
 #include "updater.h"
@@ -17,6 +18,8 @@ void setup() {
     Serial.println("\n==========================================");
     Serial.println("  ESP-ADBLOCK  (Dual-Core FreeRTOS DNS)");
     Serial.println("==========================================");
+
+    gLed.begin();
 
     if (!LittleFS.begin(true)) {
         Serial.println("[FS] LittleFS mount failed!");

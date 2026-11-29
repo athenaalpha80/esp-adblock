@@ -1,6 +1,7 @@
 #include "dns_server.h"
 #include "blocklist.h"
 #include "config.h"
+#include "led.h"
 #include "stats.h"
 
 #include <freertos/FreeRTOS.h>
@@ -13,6 +14,7 @@ AdblockDnsServer gDnsServer;
 
 static constexpr size_t DNS_MAX_PKT = 512;
 static constexpr size_t MAX_INFLIGHT = 16;
+static constexpr size_t ANS_CACHE_SIZE = 128; // 128 * 32B = 4 KB fixed static DRAM
 static constexpr uint32_t RETRY_MS = 1100;
 static constexpr uint32_t TIMEOUT_MS = 2600;
 
@@ -25,13 +27,24 @@ struct InflightSlot {
     uint16_t qEndOff = 0;
     uint16_t reqLen = 0;
     uint32_t startMs = 0;
+    uint64_t domainHash = 0;
     struct sockaddr_in clientAddr{};
     char domain[64] = {0};
     uint8_t reqCopy[256] = {0};
 };
 
-// Fixed static packet & slot tables - zero heap allocation on DNS hot path
+struct DnsAnswerCacheEntry {
+    uint64_t hash;
+    uint32_t expireMs;
+    uint16_t qtype;
+    uint8_t addrLen; // 4 (A) or 16 (AAAA)
+    uint8_t valid;
+    uint8_t addr[16];
+};
+
+// Fixed static tables exclusively owned by Core 1 dns_task (zero heap alloc, zero lock)
 static InflightSlot sSlots[MAX_INFLIGHT];
+static DnsAnswerCacheEntry sAnsCache[ANS_CACHE_SIZE];
 static uint8_t sPktBuf[DNS_MAX_PKT];
 static uint8_t sReplyBuf[DNS_MAX_PKT];
 static uint8_t sRetryBuf[256];
@@ -71,10 +84,11 @@ static bool parseDnsQuestion(const uint8_t* pkt, size_t len,
     return dpos > 0;
 }
 
-static size_t buildLocalOrBlockedReply(const uint8_t* req, uint16_t qEndOff,
-                                       uint16_t qtype, bool nxdomain,
-                                       const uint8_t* ipv4Bytes,
-                                       uint8_t* outBuf, size_t outMax) {
+static size_t buildRecordReply(const uint8_t* req, uint16_t qEndOff,
+                               uint16_t qtype, bool nxdomain,
+                               const uint8_t* addrBytes, uint8_t addrLen,
+                               uint32_t ttlSec,
+                               uint8_t* outBuf, size_t outMax) {
     if (qEndOff > outMax - 32) return 0;
     memcpy(outBuf, req, qEndOff);
 
@@ -89,28 +103,28 @@ static size_t buildLocalOrBlockedReply(const uint8_t* req, uint16_t qEndOff,
     size_t pos = qEndOff;
     if (nxdomain) return pos;
 
-    uint8_t ttl = ipv4Bytes ? 30 : 5; // 5s for blocked replies (fast unblock), 30s for local IP
-    if (qtype == 1) {
+    if ((qtype == 1 && addrLen == 4) || (qtype == 28 && addrLen == 16)) {
         outBuf[7] = 1;
         outBuf[pos++] = 0xC0; outBuf[pos++] = 0x0C;
+        outBuf[pos++] = (uint8_t)(qtype >> 8); outBuf[pos++] = (uint8_t)(qtype & 0xFF);
         outBuf[pos++] = 0x00; outBuf[pos++] = 0x01;
-        outBuf[pos++] = 0x00; outBuf[pos++] = 0x01;
-        outBuf[pos++] = 0x00; outBuf[pos++] = 0x00; outBuf[pos++] = 0x00; outBuf[pos++] = ttl;
-        outBuf[pos++] = 0x00; outBuf[pos++] = 0x04;
-        if (ipv4Bytes) memcpy(outBuf + pos, ipv4Bytes, 4);
-        else memset(outBuf + pos, 0, 4);
-        pos += 4;
-    } else if (qtype == 28 && ipv4Bytes == nullptr) {
-        outBuf[7] = 1;
-        outBuf[pos++] = 0xC0; outBuf[pos++] = 0x0C;
-        outBuf[pos++] = 0x00; outBuf[pos++] = 0x1C;
-        outBuf[pos++] = 0x00; outBuf[pos++] = 0x01;
-        outBuf[pos++] = 0x00; outBuf[pos++] = 0x00; outBuf[pos++] = 0x00; outBuf[pos++] = ttl;
-        outBuf[pos++] = 0x00; outBuf[pos++] = 0x10;
-        memset(outBuf + pos, 0, 16);
-        pos += 16;
+        outBuf[pos++] = (uint8_t)((ttlSec >> 24) & 0xFF);
+        outBuf[pos++] = (uint8_t)((ttlSec >> 16) & 0xFF);
+        outBuf[pos++] = (uint8_t)((ttlSec >> 8) & 0xFF);
+        outBuf[pos++] = (uint8_t)(ttlSec & 0xFF);
+        outBuf[pos++] = 0x00; outBuf[pos++] = addrLen;
+        if (addrBytes) memcpy(outBuf + pos, addrBytes, addrLen);
+        else memset(outBuf + pos, 0, addrLen);
+        pos += addrLen;
     }
     return pos;
+}
+
+static size_t buildBlockedReply(const uint8_t* req, uint16_t qEndOff,
+                                uint16_t qtype, bool nxdomain,
+                                uint8_t* outBuf, size_t outMax) {
+    uint8_t len = (qtype == 1) ? 4 : ((qtype == 28) ? 16 : 0);
+    return buildRecordReply(req, qEndOff, qtype, nxdomain, nullptr, len, 5, outBuf, outMax);
 }
 
 static bool skipDnsName(const uint8_t* pkt, size_t len, size_t& pos) {
@@ -133,8 +147,16 @@ static bool skipDnsName(const uint8_t* pkt, size_t len, size_t& pos) {
     return false;
 }
 
-static bool responseHasBlockedIp(const uint8_t* pkt, size_t len) {
+// Inspect upstream DNS answer: checks for blocked IPv4 AND extracts first A/AAAA for RAM cache
+static bool inspectUpstreamAnswer(const uint8_t* pkt, size_t len, uint16_t wantQtype,
+                                  bool& outHasCacheable, uint8_t outAddr[16],
+                                  uint8_t& outAddrLen, uint32_t& outTtl) {
+    outHasCacheable = false;
+    outAddrLen = 0;
+    outTtl = 0;
     if (len < 12) return false;
+
+    uint8_t rcode = pkt[3] & 0x0F;
     uint16_t qdcount = (uint16_t)((pkt[4] << 8) | pkt[5]);
     uint16_t ancount = (uint16_t)((pkt[6] << 8) | pkt[7]);
     if (ancount == 0) return false;
@@ -150,6 +172,10 @@ static bool responseHasBlockedIp(const uint8_t* pkt, size_t len) {
         if (!skipDnsName(pkt, len, pos)) return false;
         if (pos + 10 > len) return false;
         uint16_t rtype = (uint16_t)((pkt[pos] << 8) | pkt[pos + 1]);
+        uint32_t ttl = ((uint32_t)pkt[pos + 4] << 24)
+                     | ((uint32_t)pkt[pos + 5] << 16)
+                     | ((uint32_t)pkt[pos + 6] << 8)
+                     | (uint32_t)pkt[pos + 7];
         uint16_t rdlen = (uint16_t)((pkt[pos + 8] << 8) | pkt[pos + 9]);
         pos += 10;
         if (pos + rdlen > len) return false;
@@ -159,8 +185,21 @@ static bool responseHasBlockedIp(const uint8_t* pkt, size_t len) {
                             | ((uint32_t)pkt[pos + 1] << 16)
                             | ((uint32_t)pkt[pos + 2] << 8)
                             | (uint32_t)pkt[pos + 3];
-            if (gBlocklist.isIpBlocked(ipHost)) {
-                return true;
+            if (gConfig.isAdblockEnabled() && gBlocklist.isIpBlocked(ipHost)) {
+                return true; // IP blocked!
+            }
+            if (!outHasCacheable && rcode == 0 && wantQtype == 1) {
+                memcpy(outAddr, pkt + pos, 4);
+                outAddrLen = 4;
+                outTtl = ttl;
+                outHasCacheable = true;
+            }
+        } else if (rtype == 28 && rdlen == 16) {
+            if (!outHasCacheable && rcode == 0 && wantQtype == 28) {
+                memcpy(outAddr, pkt + pos, 16);
+                outAddrLen = 16;
+                outTtl = ttl;
+                outHasCacheable = true;
             }
         }
         pos += rdlen;
@@ -200,7 +239,6 @@ bool AdblockDnsServer::begin() {
     gConfig.unlockRead();
     updateUpstreams(pri, sec);
 
-    // Pinned exclusively to Core 1 (APP_CPU) so Wi-Fi/AsyncWeb/Updater on Core 0 never stall DNS
     BaseType_t ok = xTaskCreatePinnedToCore(
         taskEntry,
         "dns_task",
@@ -255,12 +293,21 @@ void AdblockDnsServer::runLoop() {
         }
     }
 
-    Serial.printf("[DNS] Core %d: Listening UDP :53 (%u-slot async, zero-alloc)\n",
-                  xPortGetCoreID(), (unsigned)MAX_INFLIGHT);
+    Serial.printf("[DNS] Core %d: Listening UDP :53 (%u-slot async, %u-entry answer cache)\n",
+                  xPortGetCoreID(), (unsigned)MAX_INFLIGHT, (unsigned)ANS_CACHE_SIZE);
 
+    memset(sAnsCache, 0, sizeof(sAnsCache));
+    uint32_t lastCacheGen = gConfig.getCacheGen();
     uint16_t nextTxId = (uint16_t)(esp_random() & 0xFFFF);
 
     while (true) {
+        // Lock-free cache invalidation whenever rules/toggles change on Core 0
+        uint32_t curGen = gConfig.getCacheGen();
+        if (curGen != lastCacheGen) {
+            memset(sAnsCache, 0, sizeof(sAnsCache));
+            lastCacheGen = curGen;
+        }
+
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(listenSock, &rfds);
@@ -284,42 +331,70 @@ void AdblockDnsServer::runLoop() {
                 if (parseDnsQuestion(sPktBuf, (size_t)n, domain, sizeof(domain), qtype, qEndOff)) {
                     uint32_t clientIp = ntohl(clientAddr.sin_addr.s_addr);
 
+                    // 1. AP Captive Portal mode -> 10.0.0.1
                     if (_captiveMode) {
                         uint8_t apIp[4] = {AP_IP_OCTETS[0], AP_IP_OCTETS[1], AP_IP_OCTETS[2], AP_IP_OCTETS[3]};
-                        size_t rlen = buildLocalOrBlockedReply(sPktBuf, qEndOff, qtype, false, apIp, sReplyBuf, sizeof(sReplyBuf));
-                        if (rlen > 0) {
-                            lwip_sendto(listenSock, sReplyBuf, rlen, 0, (struct sockaddr*)&clientAddr, addrLen);
-                        }
+                        size_t rlen = buildRecordReply(sPktBuf, qEndOff, qtype, false, apIp, (qtype == 1) ? 4 : 0, 30, sReplyBuf, sizeof(sReplyBuf));
+                        if (rlen > 0) lwip_sendto(listenSock, sReplyBuf, rlen, 0, (struct sockaddr*)&clientAddr, addrLen);
                         continue;
                     }
 
-                    if (strcasecmp(domain, "esp-adblock.local") == 0 || strcasecmp(domain, "adblock.local") == 0) {
+                    // 2. Built-in friendly hostnames (adblock.lan works everywhere without mDNS!)
+                    if (strcasecmp(domain, "adblock.lan") == 0 ||
+                        strcasecmp(domain, "esp-adblock.lan") == 0 ||
+                        strcasecmp(domain, "esp-adblock.local") == 0 ||
+                        strcasecmp(domain, "adblock.local") == 0) {
                         uint32_t localNet = _localIpNet;
                         uint8_t ipBytes[4];
                         memcpy(ipBytes, &localNet, 4);
-                        size_t rlen = buildLocalOrBlockedReply(sPktBuf, qEndOff, qtype, false, ipBytes, sReplyBuf, sizeof(sReplyBuf));
-                        if (rlen > 0) {
-                            lwip_sendto(listenSock, sReplyBuf, rlen, 0, (struct sockaddr*)&clientAddr, addrLen);
-                        }
+                        size_t rlen = buildRecordReply(sPktBuf, qEndOff, qtype, false, ipBytes, (qtype == 1) ? 4 : 0, 30, sReplyBuf, sizeof(sReplyBuf));
+                        if (rlen > 0) lwip_sendto(listenSock, sReplyBuf, rlen, 0, (struct sockaddr*)&clientAddr, addrLen);
                         continue;
                     }
 
-                    bool cached = false;
+                    // 3. User-defined Local DNS Records
+                    uint8_t customIp[4];
+                    if (gConfig.resolveLocalDns(domain, customIp)) {
+                        size_t rlen = buildRecordReply(sPktBuf, qEndOff, qtype, false, customIp, (qtype == 1) ? 4 : 0, 30, sReplyBuf, sizeof(sReplyBuf));
+                        if (rlen > 0) lwip_sendto(listenSock, sReplyBuf, rlen, 0, (struct sockaddr*)&clientAddr, addrLen);
+                        gStats.recordQuery(domain, clientIp, qtype, 0, true, 0);
+                        continue;
+                    }
+
+                    // 4. Blocklist check (Custom Allow/Block + 48-bit flash index)
+                    bool blkCached = false;
                     if (gConfig.isAdblockEnabled()) {
                         uint32_t t0 = micros();
-                        bool blocked = gBlocklist.isDomainBlocked(domain, cached);
+                        bool blocked = gBlocklist.isDomainBlocked(domain, blkCached);
                         uint16_t latMs = (uint16_t)((micros() - t0) / 1000u);
                         if (blocked) {
                             bool nx = (gConfig.getBlockMode() == BLOCK_MODE_NXDOMAIN);
-                            size_t rlen = buildLocalOrBlockedReply(sPktBuf, qEndOff, qtype, nx, nullptr, sReplyBuf, sizeof(sReplyBuf));
-                            if (rlen > 0) {
-                                lwip_sendto(listenSock, sReplyBuf, rlen, 0, (struct sockaddr*)&clientAddr, addrLen);
-                            }
-                            gStats.recordQuery(domain, clientIp, qtype, 1, cached, latMs);
+                            size_t rlen = buildBlockedReply(sPktBuf, qEndOff, qtype, nx, sReplyBuf, sizeof(sReplyBuf));
+                            if (rlen > 0) lwip_sendto(listenSock, sReplyBuf, rlen, 0, (struct sockaddr*)&clientAddr, addrLen);
+                            gLed.pulseBlock();
+                            gStats.recordQuery(domain, clientIp, qtype, 1, blkCached, latMs);
                             continue;
                         }
                     }
 
+                    // 5. Upstream DNS Answer Cache (A / AAAA < 0.1 ms!)
+                    uint64_t domHash = hashDomain48(domain, strlen(domain));
+                    if (qtype == 1 || qtype == 28) {
+                        size_t cIdx = (size_t)((domHash ^ (uint64_t)qtype) & (ANS_CACHE_SIZE - 1));
+                        const DnsAnswerCacheEntry& ce = sAnsCache[cIdx];
+                        if (ce.valid && ce.hash == domHash && ce.qtype == qtype) {
+                            int32_t remMs = (int32_t)(ce.expireMs - nowMs);
+                            if (remMs > 1000) {
+                                uint32_t remSec = (uint32_t)(remMs / 1000);
+                                size_t rlen = buildRecordReply(sPktBuf, qEndOff, qtype, false, ce.addr, ce.addrLen, remSec, sReplyBuf, sizeof(sReplyBuf));
+                                if (rlen > 0) lwip_sendto(listenSock, sReplyBuf, rlen, 0, (struct sockaddr*)&clientAddr, addrLen);
+                                gStats.recordQuery(domain, clientIp, qtype, 0, true, 0);
+                                continue;
+                            }
+                        }
+                    }
+
+                    // 6. Forward asynchronously to upstream DNS
                     int freeSlot = -1;
                     int oldestSlot = 0;
                     uint32_t oldestAge = 0;
@@ -343,6 +418,7 @@ void AdblockDnsServer::runLoop() {
                     s.qtype = qtype;
                     s.qEndOff = qEndOff;
                     s.startMs = nowMs;
+                    s.domainHash = domHash;
                     s.clientAddr = clientAddr;
                     copyStr(s.domain, sizeof(s.domain), domain);
                     s.reqLen = (uint16_t)((n <= (int)sizeof(s.reqCopy)) ? n : 0);
@@ -372,19 +448,34 @@ void AdblockDnsServer::runLoop() {
                         uint16_t latMs = (uint16_t)(nowMs - s.startMs);
                         uint32_t clientIp = ntohl(s.clientAddr.sin_addr.s_addr);
 
-                        bool ipBlocked = false;
-                        if (gConfig.isAdblockEnabled() && s.reqLen > 0 && responseHasBlockedIp(sPktBuf, (size_t)n)) {
-                            ipBlocked = true;
-                        }
+                        bool hasCacheable = false;
+                        uint8_t cAddr[16] = {0};
+                        uint8_t cAddrLen = 0;
+                        uint32_t cTtl = 0;
+                        bool ipBlocked = inspectUpstreamAnswer(sPktBuf, (size_t)n, s.qtype,
+                                                               hasCacheable, cAddr, cAddrLen, cTtl);
 
-                        if (ipBlocked) {
+                        if (ipBlocked && s.reqLen > 0) {
                             bool nx = (gConfig.getBlockMode() == BLOCK_MODE_NXDOMAIN);
-                            size_t rlen = buildLocalOrBlockedReply(s.reqCopy, s.qEndOff, s.qtype, nx, nullptr, sReplyBuf, sizeof(sReplyBuf));
-                            if (rlen > 0) {
-                                lwip_sendto(listenSock, sReplyBuf, rlen, 0, (struct sockaddr*)&s.clientAddr, sizeof(s.clientAddr));
-                            }
+                            size_t rlen = buildBlockedReply(s.reqCopy, s.qEndOff, s.qtype, nx, sReplyBuf, sizeof(sReplyBuf));
+                            if (rlen > 0) lwip_sendto(listenSock, sReplyBuf, rlen, 0, (struct sockaddr*)&s.clientAddr, sizeof(s.clientAddr));
+                            gLed.pulseBlock();
                             gStats.recordQuery(s.domain, clientIp, s.qtype, 2, false, latMs);
                         } else {
+                            // Store valid A/AAAA answer in RAM cache (TTL clamped 30s..1800s)
+                            if (hasCacheable && (s.qtype == 1 || s.qtype == 28)) {
+                                if (cTtl < 30) cTtl = 30;
+                                if (cTtl > 1800) cTtl = 1800;
+                                size_t cIdx = (size_t)((s.domainHash ^ (uint64_t)s.qtype) & (ANS_CACHE_SIZE - 1));
+                                DnsAnswerCacheEntry& ce = sAnsCache[cIdx];
+                                ce.hash = s.domainHash;
+                                ce.qtype = s.qtype;
+                                ce.addrLen = cAddrLen;
+                                memcpy(ce.addr, cAddr, cAddrLen);
+                                ce.expireMs = nowMs + cTtl * 1000UL;
+                                ce.valid = 1;
+                            }
+
                             sPktBuf[0] = (uint8_t)(s.clientTxId >> 8);
                             sPktBuf[1] = (uint8_t)(s.clientTxId & 0xFF);
                             lwip_sendto(listenSock, sPktBuf, (size_t)n, 0, (struct sockaddr*)&s.clientAddr, sizeof(s.clientAddr));
