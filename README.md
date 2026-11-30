@@ -16,11 +16,11 @@ Instead of downloading and parsing multi-megabyte text/JSON blocklists on the mi
   - Compiles fresh `blocklist.bin` daily at `03:00 UTC` from [sources.json](lists/sources.json) (**HaGeZi Multi Pro++**, **AdGuard DNS Filter**, **StevenBlack Unified**, **OISD Small**, and **IPsum Level 3**) and publishes to the `latest` GitHub Release.
   - ESP32 pulls `.bin` updates automatically on a schedule (6h / 12h / 24h / 48h / weekly) or manually via the dashboard with **atomic CRC32 verification** and zero internet downtime.
 - **Dual-Core FreeRTOS + Zero-Churn Fixed Memory:**
-  - **Core 1:** Dedicated non-blocking 16-slot UDP `:53` DNS server (`dns_task`).
-  - **Core 0:** `ESPAsyncWebServer` (`AsyncTCP`) serving gzipped `LittleFS` UI, Wi-Fi/AP/NTP manager (`net_task`), and HTTPS `.bin` updater (`upd_task`).
+  - **Core 1:** Dedicated non-blocking 16-slot UDP `:53` DNS server (`dns_task`) with a **128-entry TTL-aware upstream `A`/`AAAA` answer cache** (`< 1 ms` repeat lookups).
+  - **Core 0:** `ESPAsyncWebServer` (`AsyncTCP`) serving gzipped `LittleFS` UI, Wi-Fi/AP/NTP/LED manager (`net_task`), and HTTPS `.bin` updater (`upd_task`).
   - Fixed static buffers (`char[]`, `strncpy`/`snprintf`) across config, JSON writer, DNS slots, and flash staging to avoid heap fragmentation and watchdog resets.
 - **Minimalist Offline Dashboard:**
-  - Live stats (Total Queries, Blocked %, Est. Bandwidth Saved, Blocklist metadata), 24-hour activity chart, Top Blocked domains, Recent Queries with one-click **Allow / Block**, custom Allowlist/Blocklist, manual **Pull Now** with live progress bar, NTP sync, Wi-Fi scanner, and Static IP config.
+  - Live stats (Total Queries, Blocked % ring, Est. Bandwidth Saved, Blocklist metadata), 24-hour activity chart, Top Blocked domains, **Top Clients** with custom device nicknames, Recent Queries (`All` / `Blocked` filter, one-click **Allow / Block**), **Timed Pause** (`5m` / `15m` / `30m` / `1h`), **Local DNS** records (built-in `adblock.lan` + up to 16 custom LAN hostnames), **per-core FreeRTOS CPU usage**, `GPIO 2` status LED toggle, optional **PIN auth with persistent signed cookies** (`1d`–`90d`), manual **Pull Now** with live progress bar, smooth 12-hour NTP clock, Wi-Fi scanner, and Static IP config.
 - **Automatic Fallback Access Point:**
   - If Wi-Fi is unconfigured or unreachable, launches SoftAP **`ESP-ADBLOCK`** (password: **`!milo123`**) at **`http://10.0.0.1`** with captive portal redirect.
 
@@ -30,10 +30,10 @@ Instead of downloading and parsing multi-megabyte text/JSON blocklists on the mi
 
 | Partition | Offset | Size | Purpose |
 | --- | --- | --- | --- |
-| `nvs` | `0x9000` | `20 KB` | Wi-Fi, DNS, NTP, custom rules, persisted stats |
+| `nvs` | `0x9000` | `20 KB` | Wi-Fi, DNS, NTP, PIN/auth, custom rules, local DNS, device names, persisted stats |
 | `otadata` | `0xE000` | `8 KB` | Boot metadata |
 | `app0` | `0x10000` | `1.44 MB` | Dual-core FreeRTOS firmware |
-| `spiffs` (LittleFS) | `0x180000` | `64 KB` | Gzipped dashboard UI (`index.html.gz`, ~6.8 KB) |
+| `spiffs` (LittleFS) | `0x180000` | `64 KB` | Gzipped dashboard UI (`index.html.gz`, ~12.4 KB) |
 | `blocklist` | `0x190000` | `2.44 MB` | Raw `EADB` v1 `blocklist.bin` (up to ~412k domains) |
 
 ---
@@ -74,6 +74,34 @@ python -m esptool --chip esp32 --baud 921600 write-flash 0x190000 dist/blocklist
 ## Customizing Sources
 
 Edit [lists/sources.json](lists/sources.json) to add/remove domain or IP feeds, and [lists/allowlist.txt](lists/allowlist.txt) for domains that must never be blocked. Pushing changes to `main` automatically rebuilds and publishes a fresh `blocklist.bin`.
+
+## Stress Test & Benchmark
+
+Use [scripts/stress_test.py](scripts/stress_test.py) (zero external dependencies) to benchmark concurrent DNS throughput (QPS), block accuracy, packet drops, and `p50`/`p95`/`p99` latency against your ESP32:
+
+```bash
+# Default: 500 random domains from sources.json + 10% clean domains, 8 workers
+python scripts/stress_test.py --server 192.168.100.250
+
+# Heavier soak test: 5,000 domains, 12 concurrent workers (~45s)
+python scripts/stress_test.py --server 192.168.100.250 --count 5000 --workers 12
+
+# Full-list endurance test: ALL domains from sources.json (~1–1.5h over Wi-Fi)
+python scripts/stress_test.py --server 192.168.100.250 --all --workers 12
+
+# Fast offline burst using built-in ad domains (no internet fetch)
+python scripts/stress_test.py --server 192.168.100.250 --offline --count 1000 --workers 10
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--server` | `192.168.100.250` | ESP32 IP address |
+| `--count` | `500` | Number of ad domains to sample |
+| `--all` | `false` | Query every domain loaded from `lists/sources.json` |
+| `--workers` | `8` | Concurrent worker threads |
+| `--clean-pct` | `10` | Percentage of clean allowed domains mixed in (`0`–`50`) |
+| `--timeout` | `1.5` | Per-query UDP timeout in seconds |
+| `--offline` | `false` | Use built-in 20 ad domains without fetching remote lists |
 
 ## Inspiration
 
