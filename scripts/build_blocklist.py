@@ -368,9 +368,10 @@ def main() -> int:
     print(f"\n[OPT] Raw domain entries parsed : {raw_domain_lines:,}")
     print(f"[OPT] After exact deduplication : {len(domains):,}")
 
-    # Apply source exceptions + local allowlist
-    combined_allow = allowlist | exceptions
-    domains = remove_allowlisted(domains, combined_allow)
+    # Apply local allowlist (exact + ancestors) and upstream @@ exceptions (exact only,
+    # so narrow AdGuard subdomain rules like @@||pagead.l.doubleclick.net^ never strip root doubleclick.net!)
+    domains = remove_allowlisted(domains, allowlist)
+    domains -= exceptions
     print(f"[OPT] After allowlist filter    : {len(domains):,}")
 
     # Prune redundant subdomains while keeping source-priority order
